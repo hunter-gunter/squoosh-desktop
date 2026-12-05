@@ -3063,7 +3063,7 @@ dependencies = [
 
 [[package]]
 name = "squoosh-codecs"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "cc",
@@ -3078,7 +3078,7 @@ dependencies = [
 
 [[package]]
 name = "squoosh-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -3100,7 +3100,7 @@ dependencies = [
 
 [[package]]
 name = "squoosh-desktop"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -3119,7 +3119,7 @@ dependencies = [
 
 [[package]]
 name = "squoosh-i18n"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde_json",
  "sys-locale",

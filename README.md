@@ -25,9 +25,9 @@ A native Rust port of [Squoosh](https://github.com/GoogleChromeLabs/squoosh) for
 
 </div>
 
-## What's new in 0.1.1
+## What's new in 0.1.2
 
-🌍 **Squoosh Desktop now speaks 17 languages**, from French and German to Chinese, Japanese and Korean, and follows your system language. See the [changelog](CHANGELOG.md) for details.
+**Batch compression now has its own dark interface**, with shared comparison settings, preserved folder structure and filenames, and reliable preview navigation. Language-menu fonts remain available after switching to English. See the [changelog](CHANGELOG.md) for details.
 
 ## Highlights
 
