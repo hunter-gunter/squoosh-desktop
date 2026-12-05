@@ -23,7 +23,13 @@ use std::{
 pub struct Task {
     pub id: u64,
     pub path: PathBuf,
+    pub relative_path: PathBuf,
     pub settings: Settings,
+}
+#[derive(Clone, Debug)]
+pub struct ImportedFile {
+    pub path: PathBuf,
+    pub relative_path: PathBuf,
 }
 pub struct PreviewSide {
     pub image: RgbaImage,
@@ -31,7 +37,7 @@ pub struct PreviewSide {
     pub dimensions: (u32, u32),
 }
 pub enum Event {
-    Imported(Vec<PathBuf>),
+    Imported(Vec<ImportedFile>),
     ImportError(String),
     Inspected {
         id: u64,
@@ -60,6 +66,10 @@ pub enum Event {
     Finished {
         id: u64,
         result: Result<(PathBuf, u64), String>,
+    },
+    Skipped {
+        id: u64,
+        reason: String,
     },
     BatchDone {
         cancelled: bool,
@@ -91,32 +101,42 @@ pub struct Worker {
     pub events: Receiver<Event>,
     pub latest_preview: Arc<std::sync::atomic::AtomicU64>,
 }
-fn collect(paths: Vec<PathBuf>, recursive: bool) -> Result<Vec<PathBuf>> {
+fn collect(paths: Vec<PathBuf>, recursive: bool) -> Result<Vec<ImportedFile>> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut directories = HashSet::new();
-    let mut pending: Vec<(PathBuf, bool)> = paths.into_iter().map(|p| (p, true)).collect();
-    while let Some((path, explicit)) = pending.pop() {
+    let mut pending: Vec<(PathBuf, bool, Option<PathBuf>)> =
+        paths.into_iter().rev().map(|p| (p, true, None)).collect();
+    while let Some((path, explicit, root)) = pending.pop() {
         if path.is_dir() {
             let canonical = dunce::canonicalize(&path)?;
             if !directories.insert(canonical) {
                 continue;
             }
+            let root = root.or_else(|| path.parent().map(Path::to_path_buf));
             for entry in fs::read_dir(path)? {
                 let entry = entry?;
                 let kind = entry.file_type()?;
                 if kind.is_dir() {
-                    if recursive {
-                        pending.push((entry.path(), false));
+                    if recursive && !kind.is_symlink() {
+                        pending.push((entry.path(), false, root.clone()));
                     }
                 } else if !kind.is_symlink() {
-                    pending.push((entry.path(), false));
+                    pending.push((entry.path(), false, root.clone()));
                 }
             }
         } else if explicit || pipeline::supported(&path) {
             let canonical = dunce::canonicalize(&path).unwrap_or(path);
             if seen.insert(canonical.clone()) {
-                out.push(canonical);
+                let relative_path = root
+                    .as_ref()
+                    .and_then(|r| dunce::canonicalize(r).ok())
+                    .and_then(|r| canonical.strip_prefix(r).ok().map(Path::to_path_buf))
+                    .unwrap_or_else(|| PathBuf::from(canonical.file_name().unwrap_or_default()));
+                out.push(ImportedFile {
+                    path: canonical,
+                    relative_path,
+                });
             }
         }
         ensure!(
@@ -124,17 +144,29 @@ fn collect(paths: Vec<PathBuf>, recursive: bool) -> Result<Vec<PathBuf>> {
             t("Limit of 100,000 files exceeded")
         );
     }
-    out.sort();
+    out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
 }
-fn display_side(source: &Source, settings: &Settings, index: usize) -> Result<PreviewSide> {
+fn display_side(
+    path: &Path,
+    source: &Source,
+    settings: &Settings,
+    index: usize,
+) -> Result<PreviewSide> {
     let (image, bytes) = if settings.sides[index].format.is_none() {
         (
             pipeline::rotate(&source.image, settings.rotation),
             source.bytes,
         )
     } else {
-        let c = pipeline::convert(source, settings, index, &AtomicBool::new(false), |_| {})?;
+        let c = pipeline::convert_file(
+            path,
+            source,
+            settings,
+            index,
+            &AtomicBool::new(false),
+            |_| {},
+        )?;
         (c.image, c.bytes.len() as u64)
     };
     let dimensions = image.dimensions();
@@ -144,6 +176,45 @@ fn display_side(source: &Source, settings: &Settings, index: usize) -> Result<Pr
         bytes,
         dimensions,
     })
+}
+
+/// Write the exact requested relative path without renaming or replacing files.
+pub fn write_tree_output(
+    directory: &Path,
+    relative: &Path,
+    bytes: &[u8],
+    cancel: &AtomicBool,
+) -> Result<PathBuf> {
+    ensure!(
+        !relative.as_os_str().is_empty()
+            && relative
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_))),
+        t("Invalid relative output path")
+    );
+    ensure!(directory.is_dir(), t("The output folder does not exist"));
+    pipeline::check_cancel(cancel)?;
+    let target = directory.join(relative);
+    let parent = target.parent().unwrap();
+    let root = dunce::canonicalize(directory)?;
+    let mut current = root.clone();
+    // Check each existing directory before creating descendants through it.
+    for part in relative.parent().unwrap_or(Path::new("")).components() {
+        current.push(part.as_os_str());
+        if !current.exists() {
+            fs::create_dir(&current)?;
+        }
+        ensure!(
+            dunce::canonicalize(&current)?.starts_with(&root),
+            t("Output path leaves the output folder")
+        );
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    pipeline::check_cancel(cancel)?;
+    persist_noclobber(temp, &target).map_err(|e| e.error)?;
+    Ok(target)
 }
 /// Antivirus scanners on Windows briefly lock freshly written files, which
 /// makes the rename fail with a sharing violation: retry for about a second.
@@ -261,12 +332,12 @@ impl Worker {
                                 }
                                 match pipeline::load(&path) {
                                     Ok(source) => {
-                                        let left = display_side(&source, &settings, 0)
+                                        let left = display_side(&path, &source, &settings, 0)
                                             .map_err(|e| format!("{e:#}"));
                                         if latest.load(Ordering::Relaxed) != generation {
                                             return true;
                                         }
-                                        let right = display_side(&source, &settings, 1)
+                                        let right = display_side(&path, &source, &settings, 1)
                                             .map_err(|e| format!("{e:#}"));
                                         if latest.load(Ordering::Relaxed) == generation {
                                             send(Event::Preview {
@@ -294,13 +365,30 @@ impl Worker {
                                     if cancel.load(Ordering::Relaxed) {
                                         break;
                                     }
+                                    let mut relative = task.relative_path.clone();
+                                    if !task.settings.keep_original_format {
+                                        if let Some(format) = task.settings.sides[task.settings.export_side].format {
+                                            let ext = relative.extension().and_then(|e| e.to_str()).unwrap_or("");
+                                            if !(ext.eq_ignore_ascii_case(format.extension()) || (format == squoosh_codecs::Format::Jpeg && ext.eq_ignore_ascii_case("jpeg"))) {
+                                                relative.set_extension(format.extension());
+                                            }
+                                        }
+                                    } else if !task.path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["jpg", "jpeg", "png", "webp", "avif"].contains(&e.to_ascii_lowercase().as_str())) {
+                                        send(Event::Skipped { id: task.id, reason: t("Original-format compression is unavailable for this file. Choose JPEG, PNG, WebP or AVIF.").into() });
+                                        continue;
+                                    }
+                                    if directory.join(&relative).exists() {
+                                        send(Event::Skipped { id: task.id, reason: t("Output already exists; filename preserved").into() });
+                                        continue;
+                                    }
                                     let result = (|| -> Result<(PathBuf, u64)> {
                                         send(Event::Stage {
                                             id: task.id,
                                             stage: t("Reading").into(),
                                         });
                                         let source = pipeline::load(&task.path)?;
-                                        let result = pipeline::convert(
+                                        let result = pipeline::convert_file(
+                                            &task.path,
                                             &source,
                                             &task.settings,
                                             task.settings.export_side,
@@ -316,10 +404,9 @@ impl Worker {
                                             id: task.id,
                                             stage: t("Writing").into(),
                                         });
-                                        let output = write_output(
+                                        let output = write_tree_output(
                                             &directory,
-                                            &task.path,
-                                            result.format.extension(),
+                                            &relative,
                                             &result.bytes,
                                             &cancel,
                                         )?;

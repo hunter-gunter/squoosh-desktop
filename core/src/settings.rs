@@ -112,6 +112,9 @@ impl Default for Side {
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
+    /// Choose the encoder from each input's extension in the batch interface.
+    #[serde(default)]
+    pub keep_original_format: bool,
     pub rotation: u16,
     pub sides: [Side; 2],
     pub export_side: usize,
@@ -119,6 +122,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            keep_original_format: false,
             rotation: 0,
             sides: [
                 Side {

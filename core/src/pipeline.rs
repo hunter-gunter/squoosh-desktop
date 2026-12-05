@@ -22,6 +22,49 @@ pub struct Converted {
     pub bytes: Vec<u8>,
     pub format: Format,
 }
+
+pub struct FileConverted {
+    pub image: RgbaImage,
+    pub bytes: Vec<u8>,
+    pub extension: String,
+}
+
+/// Resolve original-format batches per file, using the same pipeline for preview and export.
+pub fn convert_file(
+    path: &Path,
+    source: &Source,
+    settings: &Settings,
+    index: usize,
+    cancel: &AtomicBool,
+    progress: impl FnMut(&str),
+) -> Result<FileConverted> {
+    settings.validate()?;
+    ensure!(index < 2, t("Invalid side"));
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let mut resolved = settings.clone();
+    if settings.keep_original_format {
+        resolved.sides[index].format = Some(match ext.to_ascii_lowercase().as_str() {
+            "jpg" | "jpeg" => Format::Jpeg,
+            "png" => Format::Png,
+            "webp" => Format::Webp,
+            "avif" => Format::Avif,
+            _ => anyhow::bail!(t(
+                "Original-format compression is unavailable for this file. Choose JPEG, PNG, WebP or AVIF."
+            )),
+        });
+    }
+    let converted = convert(source, &resolved, index, cancel, progress)?;
+    let extension = if settings.keep_original_format {
+        ext.into()
+    } else {
+        converted.format.extension().into()
+    };
+    Ok(FileConverted {
+        image: converted.image,
+        bytes: converted.bytes,
+        extension,
+    })
+}
 pub const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 fn too_large() -> &'static str {
     t("File larger than 512 MiB")

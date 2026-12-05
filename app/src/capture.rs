@@ -2,7 +2,7 @@
 //! saved once the previews have settled, then the application quits. This
 //! produces the README screenshots. `SQUOOSH_CAPTURE_FORMATS=jpeg,webp`
 //! picks the codecs of the two sides (`original`, `jpeg`, `png`, `webp`,
-//! `avif`), and `SQUOOSH_CAPTURE_DRAWER=1` opens the image list.
+//! `avif`), and `SQUOOSH_CAPTURE_PREVIEW=1` opens the comparison editor.
 use crate::App;
 use eframe::egui;
 use squoosh_codecs::Format;
@@ -28,11 +28,12 @@ impl Capture {
 impl App {
     pub(crate) fn capture_setup(&mut self) {
         if let Ok(formats) = std::env::var("SQUOOSH_CAPTURE_FORMATS") {
+            self.common.keep_original_format = false;
             for (side, name) in self.common.sides.iter_mut().zip(formats.split(',')) {
                 side.format = Format::ALL.into_iter().find(|f| f.key() == name.trim());
             }
         }
-        self.drawer = std::env::var_os("SQUOOSH_CAPTURE_DRAWER").is_some();
+        self.preview_open = std::env::var_os("SQUOOSH_CAPTURE_PREVIEW").is_some();
     }
     pub(crate) fn capture(&mut self, ctx: &egui::Context) {
         let Some(capture) = &mut self.capture else {
@@ -58,8 +59,7 @@ impl App {
             return;
         }
         let settled = !self.batch
-            && self.dirty.is_none()
-            && !self.preview_pending
+            && (!self.preview_open || (self.dirty.is_none() && !self.preview_pending))
             && self
                 .entries
                 .iter()

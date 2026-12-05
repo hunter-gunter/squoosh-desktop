@@ -1,5 +1,6 @@
 // No console window next to the GUI on Windows.
 #![cfg_attr(windows, windows_subsystem = "windows")]
+mod batch;
 #[cfg(feature = "screenshot")]
 mod capture;
 mod controls;
@@ -11,6 +12,7 @@ use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Id, Layout, Pos2, Rect, Sense, Shape,
     Stroke, TextureHandle, TextureOptions, Vec2, vec2,
 };
+use squoosh_codecs::Format;
 use squoosh_core::{
     jobs::{Command, Event, PreviewSide, Task, Worker},
     settings::{Filter, Overrides, Settings, Side},
@@ -36,6 +38,7 @@ enum Status {
     Done(u64),
     Error(String),
     Cancelled,
+    Skipped(String),
 }
 impl Status {
     fn text(&self) -> String {
@@ -46,12 +49,14 @@ impl Status {
             Self::Done(bytes) => tr!("Done · {}", size(*bytes)),
             Self::Error(error) => tr!("Error: {error}", error = error),
             Self::Cancelled => t("Cancelled").into(),
+            Self::Skipped(reason) => format!("{} · {reason}", t("Skipped")),
         }
     }
 }
 struct Entry {
     id: u64,
     path: PathBuf,
+    relative_path: PathBuf,
     overrides: Overrides,
     status: Status,
     output: Option<PathBuf>,
@@ -128,6 +133,10 @@ enum Action {
     LoadSide(usize),
 }
 struct App {
+    preview_open: bool,
+    advanced: bool,
+    editor_style: Arc<egui::Style>,
+    batch_style: Arc<egui::Style>,
     ctx: egui::Context,
     worker: Worker,
     entries: Vec<Entry>,
@@ -214,20 +223,30 @@ fn save_language(lang: Lang) {
 }
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, paths: Vec<PathBuf>) -> Self {
-        let ctx = cc.egui_ctx.clone();
-        let worker = Worker::new(move || ctx.request_repaint());
-        theme::install(&cc.egui_ctx);
+        Self::with_context(cc.egui_ctx.clone(), paths)
+    }
+    fn with_context(ctx: egui::Context, paths: Vec<PathBuf>) -> Self {
+        let repaint = ctx.clone();
+        let worker = Worker::new(move || repaint.request_repaint());
+        theme::install(&ctx);
         let (dialog_tx, dialogs) = crossbeam_channel::unbounded();
         #[cfg_attr(not(feature = "screenshot"), allow(unused_mut))]
         let mut app = Self {
-            ctx: cc.egui_ctx.clone(),
+            preview_open: false,
+            advanced: false,
+            editor_style: ctx.style_of(egui::Theme::Dark),
+            batch_style: Arc::new(batch::style()),
+            ctx,
             worker,
             entries: Vec::new(),
             next_id: 1,
             selected: None,
-            common: Settings::default(),
+            common: Settings {
+                keep_original_format: true,
+                ..Settings::default()
+            },
             individual: false,
-            recursive: false,
+            recursive: true,
             output: None,
             dialogs,
             dialog_tx,
@@ -271,7 +290,7 @@ impl App {
         if !paths.is_empty() {
             app.command(Command::Import {
                 paths,
-                recursive: false,
+                recursive: true,
             });
         }
         app
@@ -289,6 +308,18 @@ impl App {
             .and_then(|i| self.entries.get(i))
             .and_then(|e| e.overrides.resolve(&self.common).ok())
             .unwrap_or_else(|| self.common.clone())
+    }
+    fn selected_format(&self) -> Option<Format> {
+        let ext = self
+            .entries
+            .get(self.selected?)?
+            .path
+            .extension()?
+            .to_str()?;
+        Format::ALL.into_iter().find(|f| {
+            ext.eq_ignore_ascii_case(f.extension())
+                || (*f == Format::Jpeg && ext.eq_ignore_ascii_case("jpeg"))
+        })
     }
     fn changed(&mut self) {
         self.generation += 1;
@@ -320,6 +351,20 @@ impl App {
             self.common.clone()
         };
         let mut after = before.clone();
+        if after.keep_original_format {
+            let ext = self.entries[i]
+                .path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if let Some(format) = Format::ALL
+                .into_iter()
+                .find(|f| f.extension() == ext || (f.key() == "jpeg" && ext == "jpeg"))
+            {
+                after.sides[after.export_side].format = Some(format);
+            }
+        }
         for side in &mut after.sides {
             let resize = &mut side.resize;
             if svg && resize.filter != Filter::Vector {
@@ -446,11 +491,13 @@ impl App {
                     let first_new = self.entries.len();
                     let mut known: HashSet<PathBuf> =
                         self.entries.iter().map(|e| e.path.clone()).collect();
-                    for path in paths {
+                    for imported in paths {
+                        let path = imported.path;
                         if known.insert(path.clone()) {
                             self.entries.push(Entry {
                                 id: self.next_id,
                                 path,
+                                relative_path: imported.relative_path,
                                 overrides: Overrides::default(),
                                 status: Status::Ready,
                                 output: None,
@@ -574,6 +621,13 @@ impl App {
                     });
                     self.changed();
                 }
+                Event::Skipped { id, reason } => {
+                    self.done += 1;
+                    self.batch_ids.remove(&id);
+                    if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
+                        e.status = Status::Skipped(reason);
+                    }
+                }
             }
         }
         // The results bubble needs the source size, so inspect the selected
@@ -586,7 +640,8 @@ impl App {
             let (id, path) = (self.entries[i].id, self.entries[i].path.clone());
             self.command(Command::Inspect { id, path });
         }
-        if !self.batch
+        if self.preview_open
+            && !self.batch
             && self
                 .dirty
                 .is_some_and(|t| t.elapsed() >= Duration::from_millis(300))
@@ -602,7 +657,7 @@ impl App {
                 self.preview_pending = false;
             }
         }
-        if self.dirty.is_some() || self.preview_pending || self.batch {
+        if (self.preview_open && (self.dirty.is_some() || self.preview_pending)) || self.batch {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
@@ -636,6 +691,7 @@ impl App {
                 Ok(settings) => tasks.push(Task {
                     id: e.id,
                     path: e.path.clone(),
+                    relative_path: e.relative_path.clone(),
                     settings,
                 }),
                 Err(error) => {
@@ -647,10 +703,10 @@ impl App {
         if tasks.is_empty() {
             return;
         }
-        if tasks
-            .iter()
-            .any(|t| t.settings.sides[t.settings.export_side].format.is_none())
-        {
+        if tasks.iter().any(|t| {
+            !t.settings.keep_original_format
+                && t.settings.sides[t.settings.export_side].format.is_none()
+        }) {
             self.set_message(t(
                 "Choose a format for the exported side (the original image is not exported).",
             ));
@@ -817,7 +873,12 @@ impl App {
         }
     }
     /// `Output/controls` — the floating button groups under the viewport.
-    fn viewport_controls(&mut self, ui: &mut egui::Ui, rotation: &mut u16) -> bool {
+    fn viewport_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        rotation: &mut u16,
+        allow_rotation: bool,
+    ) -> bool {
         let mut rotated = false;
         // Anchor the bar a clear margin above the window edge, level with
         // the results bubbles; a narrow viewport wraps it onto two rows.
@@ -881,8 +942,19 @@ impl App {
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         ui.spacing_mut().item_spacing.x = 0.;
-                        if theme::group_button(ui, Some(Icon::Rotate), None, true, false, false)
-                            .on_hover_text(t("Rotate"))
+                        if ui
+                            .add_enabled_ui(allow_rotation, |ui| {
+                                theme::group_button(
+                                    ui,
+                                    Some(Icon::Rotate),
+                                    None,
+                                    true,
+                                    false,
+                                    false,
+                                )
+                                .on_hover_text(t("Rotate"))
+                            })
+                            .inner
                             .clicked()
                         {
                             *rotation = (*rotation + 90) % 360;
@@ -990,7 +1062,20 @@ impl App {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 0.;
                     let original = settings.sides[index].format.is_none();
-                    if original {
+                    if svg && settings.keep_original_format && index == settings.export_side {
+                        theme::options_title(ui, "SVG", theme, false, radius, |_| {});
+                        theme::section(ui, |ui| {
+                            ui.label(t("Original-format compression is unavailable for this file. Choose JPEG, PNG, WebP or AVIF."));
+                            theme::select(ui, "svg-convert", t("Keep original format"), false, |ui| {
+                                for format in Format::ALL {
+                                    if ui.selectable_label(false, controls::format_label(Some(format))).clicked() {
+                                        settings.keep_original_format = false;
+                                        settings.sides[index].format = Some(format);
+                                    }
+                                }
+                            });
+                        });
+                    } else if original {
                         // The web hides the edit block for the untouched image.
                         controls::compress(
                             ui,
@@ -1339,6 +1424,7 @@ impl App {
 
     /// The desktop-only image list, output folder and batch controls. It
     /// overlays the left options panel so the editor keeps the web layout.
+    #[allow(dead_code)]
     fn files_drawer(&mut self, ui: &mut egui::Ui) {
         if !self.drawer {
             return;
@@ -1753,10 +1839,7 @@ impl App {
         if message.is_empty() && warning.is_none() {
             return;
         }
-        let left = screen.left()
-            + theme::OPTIONS_WIDTH
-            + if self.drawer { DRAWER_WIDTH } else { 0. }
-            + 12.;
+        let left = screen.left() + theme::OPTIONS_WIDTH + 12.;
         egui::Area::new(Id::new("snackbar"))
             .order(egui::Order::Foreground)
             .fixed_pos(Pos2::new(left, screen.bottom() - 64.))
@@ -1811,25 +1894,40 @@ impl App {
             self.fonts.install(&ctx, lang, self.all_fonts);
         }
     }
-    /// The blob button in the top-left corner (`.back` in the web app).
-    fn blob_button(&mut self, ctx: &egui::Context, screen: Rect) {
-        egui::Area::new(Id::new("drawer-blob"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(screen.left_top() + vec2(14., 14.))
-            .show(ctx, |ui| {
-                let icon = if self.drawer { Icon::Close } else { Icon::Menu };
-                if theme::blob_button(ui, 58., icon, theme::HOT_PINK)
-                    .on_hover_text(t("Image list, output folder and batch conversion"))
-                    .clicked()
-                {
-                    self.drawer = !self.drawer;
+    /// Reserve a navigation row so the image and panels cannot cover Back.
+    fn preview_navigation(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("preview-navigation")
+            .exact_size(58.)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::OFF_BLACK)
+                    .inner_margin(egui::Margin::symmetric(14, 8)),
+            )
+            .show(ui, |ui| {
+                let back = ui.add(
+                    egui::Button::new(
+                        egui::RichText::new(format!("←  {}", t("Back to batch")))
+                            .color(theme::WHITE),
+                    )
+                    .fill(theme::HOT_PINK)
+                    .corner_radius(10)
+                    .min_size(vec2(160., 42.)),
+                );
+                if back.clicked() {
+                    self.preview_open = false;
                 }
             });
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.preview_open = false;
+        }
     }
 
     // --------------------------------------------------------------- pages
 
     /// The landing page, echoing the web intro: a blob over the light page.
+    #[allow(dead_code)]
     fn intro(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let rect = ui.max_rect();
@@ -1946,7 +2044,8 @@ impl App {
 
     fn editor(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let screen = ui.max_rect();
+        self.preview_navigation(ui);
+        let screen = ui.available_rect_before_wrap();
         // Registered before the panels so they take pointer priority.
         let response = ui.interact(screen, Id::new("viewport"), Sense::click_and_drag());
         self.viewport_input(ui, screen, &response);
@@ -1977,7 +2076,6 @@ impl App {
             })
             .unwrap_or_default();
 
-        self.files_drawer(ui);
         egui::Panel::left("options-1")
             .exact_size(theme::OPTIONS_WIDTH)
             .resizable(false)
@@ -1997,7 +2095,8 @@ impl App {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
-                self.viewport_controls(ui, &mut settings.rotation);
+                let allow_rotation = !(svg && settings.keep_original_format);
+                self.viewport_controls(ui, &mut settings.rotation, allow_rotation);
             });
 
         let mut export = false;
@@ -2015,17 +2114,31 @@ impl App {
                 Action::LoadSide(index) => self.dialog(5 + index as u8, &ctx),
             }
         }
+        if before
+            .sides
+            .iter()
+            .zip(&settings.sides)
+            .any(|(a, b)| a.format != b.format)
+        {
+            settings.keep_original_format = false;
+        }
         self.apply(before, settings);
         if export {
             self.start(false);
         }
-        self.blob_button(&ctx, screen);
         self.snackbar(&ctx, screen);
     }
 }
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let style = if self.preview_open {
+            self.editor_style.clone()
+        } else {
+            self.batch_style.clone()
+        };
+        ctx.set_style_of(ctx.theme(), style.clone());
+        ui.set_style(style);
         self.events(&ctx);
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -2040,10 +2153,11 @@ impl eframe::App for App {
                 recursive: self.recursive,
             });
         }
-        if self.entries.is_empty() {
-            self.intro(ui);
-        } else {
+        if self.preview_open && !self.entries.is_empty() {
             self.editor(ui);
+        } else {
+            self.preview_open = false;
+            self.batch_page(ui);
         }
         // The dashed drop outline of `.drop-valid`.
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
@@ -2088,13 +2202,14 @@ fn main() -> eframe::Result<()> {
     }
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).ok();
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1480., 920.])
-        .with_min_inner_size([1050., 650.])
+        .with_inner_size([1120., 850.])
+        .with_min_inner_size([1050., 720.])
         .with_app_id("squoosh-desktop");
     if let Some(icon) = icon {
         viewport = viewport.with_icon(icon);
     }
-    let native = eframe::NativeOptions {
+    #[allow(unused_mut)]
+    let mut native = eframe::NativeOptions {
         viewport,
         #[cfg(windows)]
         renderer: eframe::Renderer::Wgpu,
@@ -2102,9 +2217,195 @@ fn main() -> eframe::Result<()> {
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
+    // Some Windows drivers abort inside primary-backend enumeration rather
+    // than returning an error. GL avoids that startup failure; explicit
+    // WGPU_BACKEND choices still enable DX12/WARP or Vulkan when needed.
+    #[cfg(windows)]
+    if std::env::var_os("WGPU_BACKEND").is_none()
+        && let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut native.wgpu_options.wgpu_setup
+    {
+        setup.instance_descriptor.backends = eframe::wgpu::Backends::GL;
+    }
     eframe::run_native(
         "Squoosh Desktop",
         native,
         Box::new(move |cc| Ok(Box::new(App::new(cc, paths)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app_with_selection() -> App {
+        let mut app = App::with_context(egui::Context::default(), vec![]);
+        app.entries.push(Entry {
+            id: 1,
+            path: "photo.jpg".into(),
+            relative_path: "album/photo.jpg".into(),
+            overrides: Overrides::default(),
+            status: Status::Ready,
+            output: None,
+            bytes: Some(1000),
+            dimensions: Some((1200, 800)),
+            warning: None,
+            thumbnail: None,
+            inspected: true,
+        });
+        app.select(0);
+        app
+    }
+
+    #[test]
+    fn batch_and_preview_share_settings_in_both_directions() {
+        let mut app = app_with_selection();
+        let before = app.common.clone();
+        let mut changed = before.clone();
+        changed.sides[1]
+            .options
+            .get_mut("jpeg")
+            .unwrap()
+            .insert("quality".into(), 42);
+        app.apply(before, changed);
+        app.preview_open = true;
+        assert_eq!(app.resolved().sides[1].options["jpeg"]["quality"], 42);
+        let before = app.resolved();
+        let mut changed = before.clone();
+        changed.sides[1].resize.enabled = true;
+        changed.sides[1].resize.width = 640;
+        app.apply(before, changed);
+        app.preview_open = false;
+        assert!(app.common.sides[1].resize.enabled);
+        assert_eq!(app.common.sides[1].resize.width, 640);
+        assert_eq!(app.common.sides[1].options["jpeg"]["quality"], 42);
+    }
+
+    #[test]
+    fn individual_preview_edits_remain_exceptions_to_common_settings() {
+        let mut app = app_with_selection();
+        let common = app.common.clone();
+        app.individual = true;
+        app.preview_open = true;
+        let before = app.resolved();
+        let mut changed = before.clone();
+        changed.sides[1].resize.width = 320;
+        app.apply(before, changed);
+        app.preview_open = false;
+        assert_eq!(app.common, common);
+        assert_eq!(app.resolved().sides[1].resize.width, 320);
+        app.common.sides[1].resize.height = 200;
+        assert_eq!(app.resolved().sides[1].resize.height, 200);
+        app.entries[0].overrides = Overrides::default();
+        assert_eq!(app.resolved(), app.common);
+    }
+
+    #[test]
+    fn preview_returns_from_top_left_with_legacy_drawer_state() {
+        let mut app = app_with_selection();
+        app.preview_open = true;
+        app.drawer = true;
+        let settings = app.common.clone();
+        let ctx = app.ctx.clone();
+        let position = Pos2::new(80., 35.);
+        for pressed in [None, Some(true), Some(false)] {
+            let mut events = vec![egui::Event::PointerMoved(position)];
+            if let Some(pressed) = pressed {
+                events.push(egui::Event::PointerButton {
+                    pos: position,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1050., 720.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.editor(ui),
+            );
+            output.textures_delta.clear();
+        }
+        assert!(!app.preview_open);
+        assert_eq!(app.common, settings);
+    }
+
+    #[test]
+    fn language_menu_keeps_non_latin_glyphs_after_english_font_install() {
+        let mut app = app_with_selection();
+        let ctx = app.ctx.clone();
+        app.fonts.install(&ctx, Lang::En, false);
+        let font = FontId::proportional(17.);
+        let labels: Vec<_> = [Lang::ZhCn, Lang::ZhTw, Lang::Ja, Lang::Ko, Lang::Vi]
+            .into_iter()
+            .filter(|&lang| app.fonts.available(lang))
+            .map(|lang| lang.name())
+            .collect();
+        let position = Pos2::new(60., 20.);
+        for pressed in [None, Some(true), Some(false), None, None] {
+            let mut events = vec![egui::Event::PointerMoved(position)];
+            if let Some(pressed) = pressed {
+                events.push(egui::Event::PointerButton {
+                    pos: position,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1050., 720.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.allocate_ui(vec2(160., 40.), |ui| app.language_picker(ui));
+                },
+            );
+            output.textures_delta.clear();
+        }
+        assert!(
+            app.all_fonts,
+            "Opening the language menu must load all supported scripts"
+        );
+        for lang in [Lang::ZhCn, Lang::En] {
+            if !app.fonts.available(lang) {
+                continue;
+            }
+            app.fonts.install(&ctx, lang, app.all_fonts);
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                for label in &labels {
+                    assert!(
+                        ui.fonts_mut(|fonts| fonts.has_glyphs(&font, label)),
+                        "Missing glyphs for {label} after installing {}",
+                        lang.code()
+                    );
+                }
+            });
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn batch_page_renders_empty_and_populated_at_minimum_window_size() {
+        let mut app = app_with_selection();
+        let ctx = app.ctx.clone();
+        ctx.set_style_of(ctx.theme(), app.batch_style.clone());
+        for populated in [true, false] {
+            if !populated {
+                app.entries.clear();
+                app.selected = None;
+            }
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1050., 720.))),
+                    ..Default::default()
+                },
+                |ui| app.batch_page(ui),
+            );
+            assert!(!output.shapes.is_empty());
+            output.textures_delta.clear();
+        }
+    }
 }

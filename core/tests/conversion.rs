@@ -383,6 +383,7 @@ fn batch_100_images_isolates_error_and_freezes_settings() {
     let tasks = (0..100)
         .map(|id| Task {
             id,
+            relative_path: format!("{id}.png").into(),
             path: if id == 50 {
                 corrupt.clone()
             } else {
@@ -419,6 +420,213 @@ fn batch_100_images_isolates_error_and_freezes_settings() {
     }
     assert_eq!((successes, errors), (99, 1));
     assert_eq!(fs::read_dir(output).unwrap().count(), 99);
+}
+
+#[test]
+fn original_format_resolves_each_input_and_preserves_extensions() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = Settings {
+        keep_original_format: true,
+        ..Settings::default()
+    };
+    for (name, format) in [
+        ("照片.JPEG", Format::Jpeg),
+        ("图标.PNG", Format::Png),
+        ("banner.webp", Format::Webp),
+    ] {
+        let input = dir.path().join(name);
+        fs::write(
+            &input,
+            squoosh_codecs::encode(&pixels(), format, &defaults(format)).unwrap(),
+        )
+        .unwrap();
+        let source = pipeline::load(&input).unwrap();
+        let result = pipeline::convert_file(
+            &input,
+            &source,
+            &settings,
+            1,
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            result.extension,
+            input.extension().unwrap().to_str().unwrap()
+        );
+        let expected = match format {
+            Format::Jpeg => image::ImageFormat::Jpeg,
+            Format::Png => image::ImageFormat::Png,
+            _ => image::ImageFormat::WebP,
+        };
+        assert_eq!(image::guess_format(&result.bytes).unwrap(), expected);
+    }
+    assert!(
+        pipeline::convert_file(
+            &dir.path().join("animation.gif"),
+            &source(),
+            &settings,
+            1,
+            &AtomicBool::new(false),
+            |_| {}
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn exact_tree_output_preserves_names_rejects_collisions_and_escape() {
+    use squoosh_core::jobs::write_tree_output;
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = AtomicBool::new(false);
+    for name in ["相册/旅行/同名.JPEG", "相册/家庭/同名.JPEG"] {
+        let output =
+            write_tree_output(dir.path(), std::path::Path::new(name), b"first", &cancel).unwrap();
+        assert_eq!(output, dir.path().join(name));
+        assert!(
+            write_tree_output(dir.path(), std::path::Path::new(name), b"second", &cancel).is_err()
+        );
+        assert_eq!(fs::read(output).unwrap(), b"first");
+    }
+    assert!(
+        write_tree_output(
+            dir.path(),
+            std::path::Path::new("../escape.png"),
+            b"x",
+            &cancel
+        )
+        .is_err()
+    );
+    assert!(write_tree_output(dir.path(), dir.path(), b"x", &cancel).is_err());
+    cancel.store(true, Ordering::Relaxed);
+    assert!(
+        write_tree_output(
+            dir.path(),
+            std::path::Path::new("cancelled.png"),
+            b"x",
+            &cancel
+        )
+        .is_err()
+    );
+    assert!(!dir.path().join("cancelled.png").exists());
+}
+
+#[test]
+fn imported_folder_keeps_root_and_nested_relative_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let album = dir.path().join("相册");
+    fs::create_dir_all(album.join("旅行")).unwrap();
+    fs::write(album.join("封面.png"), b"a").unwrap();
+    fs::write(album.join("旅行/照片.jpeg"), b"b").unwrap();
+    let worker = Worker::new(|| {});
+    worker
+        .commands
+        .send(Command::Import {
+            paths: vec![album],
+            recursive: true,
+        })
+        .unwrap();
+    let Event::Imported(files) = worker.events.recv_timeout(Duration::from_secs(10)).unwrap()
+    else {
+        panic!("import failed")
+    };
+    let paths: std::collections::HashSet<_> =
+        files.iter().map(|f| f.relative_path.clone()).collect();
+    assert!(paths.contains(&std::path::PathBuf::from("相册/封面.png")));
+    assert!(paths.contains(&std::path::PathBuf::from("相册/旅行/照片.jpeg")));
+}
+
+#[test]
+fn batch_skips_existing_destinations_without_renaming() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.png");
+    pixels().save(&input).unwrap();
+    let output = dir.path().join("output");
+    fs::create_dir(&output).unwrap();
+    fs::write(output.join("input.png"), b"existing").unwrap();
+    let worker = Worker::new(|| {});
+    worker
+        .commands
+        .send(Command::Batch {
+            tasks: vec![Task {
+                id: 1,
+                path: input,
+                relative_path: "input.png".into(),
+                settings: settings(Format::Png),
+            }],
+            directory: output.clone(),
+            cancel: Arc::new(AtomicBool::new(false)),
+        })
+        .unwrap();
+    assert!(matches!(
+        worker.events.recv_timeout(Duration::from_secs(10)).unwrap(),
+        Event::Skipped { id: 1, .. }
+    ));
+    assert!(matches!(
+        worker.events.recv_timeout(Duration::from_secs(10)).unwrap(),
+        Event::BatchDone { cancelled: false }
+    ));
+    assert_eq!(fs::read(output.join("input.png")).unwrap(), b"existing");
+    assert_eq!(fs::read_dir(output).unwrap().count(), 1);
+}
+
+#[test]
+fn svg_uses_native_raster_conversion_and_skips_original_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("vector.svg");
+    fs::write(&input, br##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="60"><rect width="100" height="60" fill="red"/></svg>"##).unwrap();
+    let source = pipeline::load(&input).unwrap();
+    let original = Settings {
+        keep_original_format: true,
+        ..Settings::default()
+    };
+    assert!(
+        pipeline::convert_file(
+            &input,
+            &source,
+            &original,
+            1,
+            &AtomicBool::new(false),
+            |_| {}
+        )
+        .is_err()
+    );
+    for format in Format::ALL {
+        let converted = pipeline::convert_file(
+            &input,
+            &source,
+            &settings(format),
+            1,
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(converted.image.dimensions(), (100, 60));
+        assert_eq!(converted.extension, format.extension());
+    }
+    let worker = Worker::new(|| {});
+    worker
+        .commands
+        .send(Command::Batch {
+            tasks: vec![Task {
+                id: 1,
+                path: input,
+                relative_path: "vector.svg".into(),
+                settings: original,
+            }],
+            directory: dir.path().into(),
+            cancel: Arc::new(AtomicBool::new(false)),
+        })
+        .unwrap();
+    assert!(matches!(
+        worker.events.recv_timeout(Duration::from_secs(10)).unwrap(),
+        Event::Skipped { id: 1, .. }
+    ));
+    assert!(matches!(
+        worker.events.recv_timeout(Duration::from_secs(10)).unwrap(),
+        Event::BatchDone { cancelled: false }
+    ));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 #[test]
 fn stale_previews_and_cancelled_batch() {
