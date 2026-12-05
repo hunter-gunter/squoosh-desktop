@@ -88,4 +88,4 @@ The `codecs/options.json` registry defines the defaults, bounds and English labe
 - **Filters**: triangle, Catmull-Rom, Mitchell, Lanczos3, HQX (2/3/4× pre-upscale, then Catmull-Rom), SVG vector. As on the web, selecting an SVG image picks the vector filter and a raster image picks a raster filter; in a batch, a raster image set to vector is resized with Lanczos3.
 - **Browser filters**: pixelated → nearest neighbor; low → triangle; medium → Catmull-Rom; high → Lanczos3. These mappings do not reproduce the exact pixels of each browser.
 - **Palette**: 2–256 colors, dithering 0–1, ZX mode on 8×8 blocks with two compatible colors per block.
-- Browser JPEG/PNG inputs become aliases of the matching native format; output codecs other than JPEG/PNG/WebP/AVIF are out of scope.
+- Browser JPEG/PNG inputs become aliases of the matching native format. Outputs use JPEG/PNG/WebP/AVIF. SVG inputs can be previewed and rasterized with resvg; SVG output is not supported.

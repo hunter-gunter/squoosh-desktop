@@ -74,19 +74,6 @@ fn source(icon: Icon) -> String {
             "0 -1.95 9.8 9.8",
             r#"<path d="M8.2.2a1 1 0 011.4 1.4l-4 4a1 1 0 01-1.4 0l-4-4A1 1 0 011.6.2l3.3 3.3L8.2.2z"/>"#,
         ),
-        Icon::BackBlob => svg(
-            "0 0 61 53.3",
-            r#"<path d="M0 25.6c-.5-7.1 4.1-14.5 10-19.1S23.4.1 32.2 0c8.8 0 19 1.6 24.4 8s5.6 17.8 1.7 27a29.7 29.7 0 01-20.5 18c-8.4 1.5-17.3-2.6-24.5-8S.5 32.6.1 25.6z"/>"#,
-        ),
-        Icon::Close => svg(
-            "0 0 61 53.3",
-            r#"<path d="M41.6 17.1l-2-2.1-8.3 8.2-8.2-8.2-2 2 8.2 8.3-8.3 8.2 2.1 2 8.2-8.1 8.3 8.2 2-2-8.2-8.3z"/>"#,
-        ),
-        // Material "menu", placed like the back button's cross.
-        Icon::Menu => svg(
-            "0 0 61 53.3",
-            r#"<path transform="translate(19.3 14.6) scale(1)" d="M3 18h18v-2H3v2zm0-5h18v-2H3v2zm0-7v2h18V6H3z"/>"#,
-        ),
         Icon::AddImage => path(
             "M19 7v3h-2V7h-3V5h3V2h2v3h3v2h-3zm-3 4V8h-3V5H5a2 2 0 00-2 2v12c0 1.1.9 2 2 2h12a2 2 0 002-2v-8h-3zM5 19l3-4 2 3 3-4 4 5H5z",
         ),

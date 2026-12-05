@@ -19,8 +19,8 @@ resvg = "0.48"
 fontdb = "0.24"
 skrifa = "0.44"
 
-# Direct3D 12 on Windows (WARP when no GPU driver is present, e.g. in a VM
-# or over Remote Desktop), with Vulkan and OpenGL as fallbacks.
+# Windows supports wgpu GL by default, with DX12/WARP and Vulkan available
+# through WGPU_BACKEND for environments that need them.
 [target.'cfg(windows)'.dependencies]
 eframe = { version = "0.36.2", default-features = false, features = ["wgpu"] }
 

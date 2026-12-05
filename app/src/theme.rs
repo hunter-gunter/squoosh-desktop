@@ -203,9 +203,6 @@ pub enum Icon {
     Checked,
     Unchecked,
     Arrow,
-    BackBlob,
-    Close,
-    Menu,
     AddImage,
     Folder,
     Trash,
@@ -754,24 +751,6 @@ pub fn group_button(
             WHITE,
         );
     }
-    if response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    response
-}
-
-/// The top-left blob button (`.back` in the web app): its blob, then the glyph.
-pub fn blob_button(ui: &mut Ui, size: f32, icon: Icon, color: Color32) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    let grow = if response.hovered() { 1.06 } else { 1.0 };
-    let rect = Rect::from_center_size(rect.center(), rect.size() * grow);
-    draw_icon(
-        ui.painter(),
-        rect,
-        Icon::BackBlob,
-        color.gamma_multiply(0.77),
-    );
-    draw_icon(ui.painter(), rect, icon, WHITE);
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }

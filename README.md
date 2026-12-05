@@ -75,15 +75,40 @@ Ready-made packages are attached to every [GitHub release](https://github.com/hu
 > [!NOTE]
 > The Windows binaries are not signed yet, so SmartScreen shows a warning on first launch.
 
-## Usage
+## Batch interface
+
+The default screen is a dark batch list with pink accents. Drop images or folders into the
+window, or use **Add images** / **Add a folder**. Folder imports include subfolders.
+Choose the output format, dimensions and quality, select an output folder, and
+click **Compress images**. The list shows original/output sizes and savings;
+hover a failed or skipped row for its explanation.
+
+**Preview** opens the comparison editor described below. Its settings and the
+batch screen share the same state; the pink **Back to batch** button at the top
+left (or Escape) returns to the list. File management and output settings live
+on the batch screen. **More settings** switches between common settings and selected-image
+exceptions and exposes the existing WebP target-size option.
+
+Original-format compression is the default for JPEG, PNG, WebP and AVIF.
+SVG, GIF, BMP and TIFF need an explicit raster output format. SVG preview,
+vector-aware resizing and conversion use the existing native resvg pipeline.
+All compression uses the native encoders; no Node.js runtime is required.
+
+Folder output preserves the imported folder name and all relative subdirectories:
+`photos/travel/a.jpeg` becomes `<output>/photos/travel/a.jpeg`. Original-format
+compression keeps the complete filename and extension; explicit format conversion
+changes only the extension. Existing destinations are skipped without renaming or
+overwriting. For loose files, the output is `<output>/<filename>`.
+
+## Comparison editor
 
 The interface follows [squoosh.app](https://squoosh.app): the image fills the window, the two settings panels float on the sides (pink on the left, blue on the right), and the view controls sit at the bottom.
 
 1. **Add images**: drop files or folders on the window, or use the buttons. Tick *Include subfolders* to search folders recursively. Duplicate paths are ignored.
-2. **Tune both sides**: each panel has an **Edit** section (*Resize*, *Reduce palette*) and a **Compress** section (codec, settings and folded *Advanced settings*). By default the left side shows the original image and the right side encodes AVIF at quality 50. The icons in the *Edit* header copy the settings to the other side, save them to a file or load them back.
+2. **Tune both sides**: each panel has an **Edit** section (*Resize*, *Reduce palette*) and a **Compress** section (codec, settings and folded *Advanced settings*). The left side initially shows the original image; the right side follows the batch settings. Choosing another codec leaves original-format mode. The icons in the *Edit* header copy the settings to the other side, save them to a file or load them back.
 3. **Compare**: drag the divider, drag the image to pan, use the mouse wheel to zoom. The bottom bar controls zoom, rotation, preview smoothing and the light or dark background; click the zoom percentage to fit the image. Previews are computed 300 ms after the last change.
 4. **Read the result**: the bubble under each panel shows the output size and how much smaller or larger it is than the original.
-5. **Export**: the round button next to the bubble picks that side and exports it to the output folder. The pink button in the top-left corner opens the **image list**, where you choose the output folder, export the selected image or convert the whole batch.
+5. **Export**: the round button next to the bubble picks that side and exports it to the output folder. Use **Back to batch** at the top left to manage images, choose an output folder or compress the batch.
 
 <details>
 <summary><b>Batch conversion in detail</b></summary>
@@ -92,14 +117,14 @@ The interface follows [squoosh.app](https://squoosh.app): the image fills the wi
 - Settings are copied when a batch starts; later changes do not affect it.
 - An error on one file does not stop the others. Each file shows its own status in the list.
 - Cancelling waits for the current codec to return and keeps the files already written.
-- Existing files are never overwritten: `photo.webp`, `photo_1.webp`, and so on. Each output is written to a temporary file in the output folder and only published once complete.
+- Existing files are skipped, with filenames preserved. Each output is written to a temporary file in its destination folder and only published once complete.
 
 </details>
 
 <details>
 <summary><b>Platform notes</b></summary>
 
-- **Windows**: drag and drop from Explorer works directly. Rendering uses Direct3D 12 (WARP when no GPU driver is present), with Vulkan or OpenGL as fallbacks; `WGPU_BACKEND=gl` forces OpenGL.
+- **Windows**: drag and drop from Explorer works directly. Rendering defaults to OpenGL to avoid primary-backend driver crashes during startup. `WGPU_BACKEND=dx12` selects Direct3D 12 (with WARP when no GPU driver is present); `WGPU_BACKEND=vulkan` selects Vulkan.
 - **Linux**: native file dialogs use the desktop's file portal (`xdg-desktop-portal-gtk`, or `xdg-desktop-portal-kde` on KDE). Drag and drop goes through X11, so under Wayland the app starts through XWayland because winit does not support file drops on native Wayland. `SQUOOSH_WAYLAND=1` forces native Wayland, without drag and drop.
 
 </details>
